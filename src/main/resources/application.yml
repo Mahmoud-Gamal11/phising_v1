@@ -1,0 +1,112 @@
+spring:
+  application:
+    name: phishbust-backend
+  main:
+    # Explicitly run on Servlet stack (Tomcat) while keeping WebClient available from WebFlux.
+    web-application-type: servlet
+
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+    driver-class-name: oracle.jdbc.OracleDriver
+    hikari:
+      pool-name: PhishBustHikariPool
+      maximum-pool-size: ${DB_POOL_MAX_SIZE:10}
+      minimum-idle: ${DB_POOL_MIN_IDLE:2}
+      connection-timeout: ${DB_POOL_CONNECTION_TIMEOUT_MS:30000}
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: false
+
+server:
+  port: ${SERVER_PORT:8080}
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-exception: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: when_authorized
+
+# Disabled by default for safety; explicitly enabled in application-dev.yml.
+springdoc:
+  api-docs:
+    enabled: false
+  swagger-ui:
+    enabled: false
+
+phishbust:
+  integration:
+    virustotal:
+      enabled: ${VIRUSTOTAL_ENABLED:false}
+      base-url: ${VIRUSTOTAL_BASE_URL:https://www.virustotal.com/api/v3}
+      api-key: ${VIRUSTOTAL_API_KEY:}
+      connect-timeout: ${VIRUSTOTAL_CONNECT_TIMEOUT:5s}
+      response-timeout: ${VIRUSTOTAL_RESPONSE_TIMEOUT:15s}
+      poll-interval: ${VIRUSTOTAL_POLL_INTERVAL:5s}
+      max-poll-attempts: ${VIRUSTOTAL_MAX_POLL_ATTEMPTS:6}
+      max-retries: ${VIRUSTOTAL_MAX_RETRIES:1}
+      retry-backoff: ${VIRUSTOTAL_RETRY_BACKOFF:500ms}
+
+  url-analysis:
+    cache-ttl: ${PHISHBUST_CACHE_TTL:24h}
+    failed-cache-ttl: ${PHISHBUST_FAILED_CACHE_TTL:15m}
+    pending-timeout: ${PHISHBUST_PENDING_TIMEOUT:10m}
+    max-url-length: ${PHISHBUST_MAX_URL_LENGTH:2048}
+    lexical:
+      enabled: ${PHISHBUST_LEXICAL_ENABLED:true}
+      suspicious-url-length-threshold: ${PHISHBUST_LEXICAL_URL_LENGTH_THRESHOLD:100}
+      max-subdomain-count: ${PHISHBUST_LEXICAL_MAX_SUBDOMAINS:3}
+      suspicious-hostname-length-threshold: ${PHISHBUST_LEXICAL_HOSTNAME_LENGTH_THRESHOLD:50}
+      max-hostname-hyphens: ${PHISHBUST_LEXICAL_MAX_HOSTNAME_HYPHENS:3}
+      max-percent-encoded-tokens: ${PHISHBUST_LEXICAL_MAX_ENCODED_TOKENS:5}
+      max-percent-encoded-ratio: ${PHISHBUST_LEXICAL_MAX_ENCODED_RATIO:0.15}
+
+  http:
+    connect-timeout: ${PHISHBUST_HTTP_CONNECT_TIMEOUT:5s}
+    read-timeout: ${PHISHBUST_HTTP_READ_TIMEOUT:15s}
+    write-timeout: ${PHISHBUST_HTTP_WRITE_TIMEOUT:15s}
+    response-timeout: ${PHISHBUST_HTTP_RESPONSE_TIMEOUT:20s}
+
+  rate-limit:
+    enabled: ${PHISHBUST_RATE_LIMIT_ENABLED:true}
+    requests-per-minute: ${PHISHBUST_RATE_LIMIT_REQUESTS_PER_MINUTE:60}
+    burst-capacity: ${PHISHBUST_RATE_LIMIT_BURST_CAPACITY:20}
+    max-buckets: ${PHISHBUST_RATE_LIMIT_MAX_BUCKETS:10000}
+    trust-forwarded-headers: ${PHISHBUST_RATE_LIMIT_TRUST_FORWARDED_HEADERS:false}
+    trusted-proxies: ${PHISHBUST_RATE_LIMIT_TRUSTED_PROXIES:}
+
+  security:
+    cors:
+      allowed-origins: ${PHISHBUST_CORS_ALLOWED_ORIGINS:}
+      allowed-methods: GET,POST,PUT,PATCH,DELETE,OPTIONS
+      allowed-headers: Authorization,Content-Type,Accept,X-Requested-With
+      allow-credentials: ${PHISHBUST_CORS_ALLOW_CREDENTIALS:false}
+      max-age: ${PHISHBUST_CORS_MAX_AGE:3600s}
+
+logging:
+  level:
+    root: INFO
+    com.phishbust: INFO
+    org.springframework.security: WARN
+    org.flywaydb: INFO
+  pattern:
+    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level [%thread] %logger{36} - %msg%n"
