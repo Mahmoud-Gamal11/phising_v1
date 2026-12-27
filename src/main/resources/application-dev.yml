@@ -21,6 +21,13 @@ springdoc:
     path: /swagger-ui.html
 
 phishbust:
+  integration:
+    virustotal:
+      # Remains disabled by default until explicitly enabled via environment variables:
+      #   VIRUSTOTAL_ENABLED=true
+      #   VIRUSTOTAL_API_KEY=<your-virustotal-api-key>
+      enabled: ${VIRUSTOTAL_ENABLED:false}
+      api-key: ${VIRUSTOTAL_API_KEY:}
   security:
     cors:
       allowed-origins: ${PHISHBUST_CORS_ALLOWED_ORIGINS:http://localhost:3000,http://localhost:5173}

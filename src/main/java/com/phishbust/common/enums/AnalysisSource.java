@@ -7,6 +7,7 @@ package com.phishbust.common.enums;
 public enum AnalysisSource {
     VIRUSTOTAL,
     LEXICAL_ANALYSIS,
+    AI_MODEL,
     CACHE,
     INTERNAL,
     UNKNOWN

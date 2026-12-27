@@ -5,6 +5,7 @@ package com.phishbust.common.enums;
  */
 public enum DecisionStatus {
     SAFE,
+    SUSPICIOUS,
     DANGEROUS,
     COULD_NOT_VERIFY
 }

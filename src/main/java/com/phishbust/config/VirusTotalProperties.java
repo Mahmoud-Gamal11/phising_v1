@@ -27,6 +27,11 @@ public record VirusTotalProperties(
         @NotNull Duration retryBackoff
 ) {
 
+    public VirusTotalProperties {
+        baseUrl = baseUrl == null ? "" : baseUrl.trim();
+        apiKey = apiKey == null ? "" : apiKey.trim();
+    }
+
     /**
      * Fails application startup safely if VirusTotal is enabled without an API key.
      */

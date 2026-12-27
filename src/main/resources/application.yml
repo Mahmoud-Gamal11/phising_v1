@@ -65,6 +65,13 @@ phishbust:
       max-poll-attempts: ${VIRUSTOTAL_MAX_POLL_ATTEMPTS:6}
       max-retries: ${VIRUSTOTAL_MAX_RETRIES:1}
       retry-backoff: ${VIRUSTOTAL_RETRY_BACKOFF:500ms}
+    ai:
+      enabled: ${PHISHBUST_AI_ENABLED:false}
+      base-url: ${PHISHBUST_AI_BASE_URL:}
+      connect-timeout: ${PHISHBUST_AI_CONNECT_TIMEOUT:3s}
+      response-timeout: ${PHISHBUST_AI_RESPONSE_TIMEOUT:10s}
+      expected-model-version: ${PHISHBUST_AI_EXPECTED_MODEL_VERSION:}
+      allow-uncalibrated-clean-evidence: ${PHISHBUST_AI_ALLOW_UNCALIBRATED_CLEAN:false}
 
   url-analysis:
     cache-ttl: ${PHISHBUST_CACHE_TTL:24h}
@@ -79,6 +86,17 @@ phishbust:
       max-hostname-hyphens: ${PHISHBUST_LEXICAL_MAX_HOSTNAME_HYPHENS:3}
       max-percent-encoded-tokens: ${PHISHBUST_LEXICAL_MAX_ENCODED_TOKENS:5}
       max-percent-encoded-ratio: ${PHISHBUST_LEXICAL_MAX_ENCODED_RATIO:0.15}
+    verdict:
+      allow-safe-classification: ${PHISHBUST_VERDICT_ALLOW_SAFE:true}
+      evidence-max-age: ${PHISHBUST_VERDICT_EVIDENCE_MAX_AGE:24h}
+      min-engines-for-safe: ${PHISHBUST_VERDICT_MIN_ENGINES_FOR_SAFE:20}
+      critical-malicious-threshold: ${PHISHBUST_VERDICT_CRITICAL_MALICIOUS_THRESHOLD:5}
+    async:
+      core-pool-size: ${PHISHBUST_ASYNC_CORE_POOL_SIZE:4}
+      max-pool-size: ${PHISHBUST_ASYNC_MAX_POOL_SIZE:8}
+      queue-capacity: ${PHISHBUST_ASYNC_QUEUE_CAPACITY:100}
+      thread-name-prefix: ${PHISHBUST_ASYNC_THREAD_PREFIX:phishbust-analysis-}
+      await-termination-seconds: ${PHISHBUST_ASYNC_AWAIT_TERMINATION_SECONDS:30}
 
   http:
     connect-timeout: ${PHISHBUST_HTTP_CONNECT_TIMEOUT:5s}
@@ -99,6 +117,7 @@ phishbust:
       allowed-origins: ${PHISHBUST_CORS_ALLOWED_ORIGINS:}
       allowed-methods: GET,POST,PUT,PATCH,DELETE,OPTIONS
       allowed-headers: Authorization,Content-Type,Accept,X-Requested-With
+      exposed-headers: Location,Retry-After,X-RateLimit-Limit,X-RateLimit-Remaining
       allow-credentials: ${PHISHBUST_CORS_ALLOW_CREDENTIALS:false}
       max-age: ${PHISHBUST_CORS_MAX_AGE:3600s}
 

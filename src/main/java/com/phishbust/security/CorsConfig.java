@@ -29,6 +29,7 @@ public class CorsConfig {
         configuration.setAllowedOrigins(origins);
         configuration.setAllowedMethods(properties.allowedMethods());
         configuration.setAllowedHeaders(properties.allowedHeaders());
+        configuration.setExposedHeaders(properties.exposedHeaders());
         configuration.setAllowCredentials(properties.allowCredentials());
         configuration.setMaxAge(properties.maxAge().toSeconds());
 

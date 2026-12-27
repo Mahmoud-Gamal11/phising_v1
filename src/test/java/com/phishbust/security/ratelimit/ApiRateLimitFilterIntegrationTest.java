@@ -34,12 +34,13 @@ class ApiRateLimitFilterIntegrationTest {
     void returns429WithStandardApiErrorResponseWhenBurstExceededAndExcludesActuatorHealth() throws Exception {
         String clientIp = "198.51.100.77";
 
-        // First 2 requests are allowed by burstCapacity=2 (returns 400 validation error from controller)
+        // First 2 POST requests are allowed by burstCapacity=2 (returns 400 validation error from controller)
         mockMvc.perform(post("/api/v1/urls/analyze")
                         .with(req -> { req.setRemoteAddr(clientIp); return req; })
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"url\":\"   \"}"))
                 .andExpect(status().isBadRequest())
+                .andExpect(header().string("X-RateLimit-Limit", "60"))
                 .andExpect(header().exists("X-RateLimit-Remaining"));
 
         mockMvc.perform(post("/api/v1/urls/analyze")
@@ -47,18 +48,40 @@ class ApiRateLimitFilterIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"url\":\"   \"}"))
                 .andExpect(status().isBadRequest())
+                .andExpect(header().string("X-RateLimit-Limit", "60"))
                 .andExpect(header().string("X-RateLimit-Remaining", "0"));
 
-        // 3rd immediate request is rate-limited with 429 + Retry-After + ApiErrorResponse
+        // 3rd immediate POST request is rate-limited with 429 + Retry-After + ApiErrorResponse
         mockMvc.perform(post("/api/v1/urls/analyze")
                         .with(req -> { req.setRemoteAddr(clientIp); return req; })
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"url\":\"   \"}"))
                 .andExpect(status().isTooManyRequests())
                 .andExpect(header().exists("Retry-After"))
+                .andExpect(header().string("X-RateLimit-Limit", "60"))
                 .andExpect(jsonPath("$.status").value(429))
                 .andExpect(jsonPath("$.code").value("RATE_LIMIT_EXCEEDED"))
                 .andExpect(jsonPath("$.path").value("/api/v1/urls/analyze"));
+
+        // Legitimate GET polling uses its own READ bucket and is NOT blocked by POST exhaustion
+        String randomId = "11111111-1111-1111-1111-111111111111";
+        mockMvc.perform(get("/api/v1/urls/analyses/{id}", randomId)
+                        .with(req -> { req.setRemoteAddr(clientIp); return req; }))
+                .andExpect(status().isNotFound())
+                .andExpect(header().string("X-RateLimit-Limit", "60"))
+                .andExpect(header().string("X-RateLimit-Remaining", "1"));
+
+        mockMvc.perform(get("/api/v1/urls/analyses/{id}", randomId)
+                        .with(req -> { req.setRemoteAddr(clientIp); return req; }))
+                .andExpect(status().isNotFound())
+                .andExpect(header().string("X-RateLimit-Remaining", "0"));
+
+        // Excessive GET polling is still bounded and returns 429 once its READ bucket is exhausted
+        mockMvc.perform(get("/api/v1/urls/analyses/{id}", randomId)
+                        .with(req -> { req.setRemoteAddr(clientIp); return req; }))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(header().exists("Retry-After"))
+                .andExpect(jsonPath("$.code").value("RATE_LIMIT_EXCEEDED"));
 
         // Actuator health remains excluded from rate limiting
         mockMvc.perform(get("/actuator/health")

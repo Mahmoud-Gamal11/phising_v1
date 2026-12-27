@@ -100,13 +100,16 @@ class UrlAnalysisControllerValidationTest {
         JsonNode root = objectMapper.readTree(postResult.getResponse().getContentAsString());
         String analysisId = root.path("data").path("analysisId").asText();
 
-        mockMvc.perform(get("/api/v1/urls/analyses/{id}", analysisId))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.analysisId").value(analysisId))
-                .andExpect(jsonPath("$.data.analysisStatus").value("COMPLETED"))
-                .andExpect(jsonPath("$.data.decisionStatus").value("DANGEROUS"))
-                .andExpect(jsonPath("$.data.detectionStats.maliciousCount").value(4))
-                .andExpect(jsonPath("$.data.signals[0].code").value("SUSPICIOUS_KEYWORD"));
+        // Poll GET deterministically until background worker finishes submission and GET refreshes to 200 COMPLETED
+        MvcResult completedResult = awaitTerminalGet(analysisId);
+        JsonNode completedBody = objectMapper.readTree(completedResult.getResponse().getContentAsString());
+        org.assertj.core.api.Assertions.assertThat(completedBody.path("data").path("analysisId").asText()).isEqualTo(analysisId);
+        org.assertj.core.api.Assertions.assertThat(completedBody.path("data").path("analysisStatus").asText()).isEqualTo("COMPLETED");
+        org.assertj.core.api.Assertions.assertThat(completedBody.path("data").path("decisionStatus").asText()).isEqualTo("DANGEROUS");
+        org.assertj.core.api.Assertions.assertThat(completedBody.path("data").path("riskLevel").asText()).isEqualTo("HIGH");
+        org.assertj.core.api.Assertions.assertThat(completedBody.path("data").path("verdictPolicyVersion").asText()).isEqualTo("v2-multi-signal");
+        org.assertj.core.api.Assertions.assertThat(completedBody.path("data").path("detectionStats").path("maliciousCount").asInt()).isEqualTo(4);
+        org.assertj.core.api.Assertions.assertThat(completedBody.path("data").path("signals").get(0).path("code").asText()).isEqualTo("SUSPICIOUS_KEYWORD");
 
         // Subsequent POST for same URL (different host casing) hits COMPLETED cache and preserves lexical signals
         mockMvc.perform(post("/api/v1/urls/analyze")
@@ -116,25 +119,47 @@ class UrlAnalysisControllerValidationTest {
                 .andExpect(jsonPath("$.data.analysisId").value(analysisId))
                 .andExpect(jsonPath("$.data.resolution").value("CACHE_HIT"))
                 .andExpect(jsonPath("$.data.decisionStatus").value("DANGEROUS"))
+                .andExpect(jsonPath("$.data.verdictPolicyVersion").value("v2-multi-signal"))
                 .andExpect(jsonPath("$.data.signals[0].code").value("SUSPICIOUS_KEYWORD"));
     }
 
     @Test
-    void returnsCouldNotVerifyWhenProviderFailsNeverSafe() throws Exception {
+    void returnsCouldNotVerifyWhenBackgroundProviderFailsNeverSafe() throws Exception {
         when(threatIntelligenceProvider.submitUrl(anyString())).thenThrow(
                 new ThreatIntelligenceException(
                         AnalysisSource.VIRUSTOTAL, ThreatIntelligenceErrorCode.PROVIDER_SERVER_ERROR, "Provider down"
                 )
         );
 
-        mockMvc.perform(post("/api/v1/urls/analyze")
+        MvcResult postResult = mockMvc.perform(post("/api/v1/urls/analyze")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"url\":\"https://provider-fail.example.test\"}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.analysisStatus").value("FAILED"))
-                .andExpect(jsonPath("$.data.decisionStatus").value("COULD_NOT_VERIFY"))
-                .andExpect(jsonPath("$.data.riskLevel").value("UNKNOWN"))
-                .andExpect(jsonPath("$.data.retryAfterSeconds").isNumber());
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.data.analysisStatus").value("PENDING"))
+                .andReturn();
+
+        String analysisId = objectMapper.readTree(postResult.getResponse().getContentAsString())
+                .path("data").path("analysisId").asText();
+
+        MvcResult failedResult = awaitTerminalGet(analysisId);
+        JsonNode failedBody = objectMapper.readTree(failedResult.getResponse().getContentAsString());
+        org.assertj.core.api.Assertions.assertThat(failedBody.path("data").path("analysisStatus").asText()).isEqualTo("FAILED");
+        org.assertj.core.api.Assertions.assertThat(failedBody.path("data").path("decisionStatus").asText()).isEqualTo("COULD_NOT_VERIFY");
+        org.assertj.core.api.Assertions.assertThat(failedBody.path("data").path("riskLevel").asText()).isEqualTo("UNKNOWN");
+        org.assertj.core.api.Assertions.assertThat(failedBody.path("data").path("verdictPolicyVersion").asText()).isEqualTo("v2-multi-signal");
+        org.assertj.core.api.Assertions.assertThat(failedBody.path("data").path("evidence").get(0).path("availability").asText()).isEqualTo("FAILED");
+    }
+
+    private MvcResult awaitTerminalGet(String analysisId) throws Exception {
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (System.currentTimeMillis() < deadline) {
+            MvcResult result = mockMvc.perform(get("/api/v1/urls/analyses/{id}", analysisId)).andReturn();
+            if (result.getResponse().getStatus() == 200) {
+                return result;
+            }
+            Thread.sleep(25);
+        }
+        throw new AssertionError("Timed out waiting for async analysis " + analysisId + " to reach terminal status");
     }
 
     @Test
@@ -143,5 +168,37 @@ class UrlAnalysisControllerValidationTest {
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.status").value(404))
                 .andExpect(jsonPath("$.code").value("RESOURCE_NOT_FOUND"));
+    }
+
+    @Test
+    void returnsStandardized4xxErrorsForMalformedJsonInvalidUuidMethodNotAllowedAndUnsupportedMediaType() throws Exception {
+        mockMvc.perform(post("/api/v1/urls/analyze")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{invalid-json"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.code").value("MALFORMED_REQUEST_BODY"));
+
+        mockMvc.perform(get("/api/v1/urls/analyses/not-a-valid-uuid"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.status").value(400))
+                .andExpect(jsonPath("$.code").value("INVALID_PARAMETER_TYPE"));
+
+        mockMvc.perform(get("/api/v1/urls/analyze"))
+                .andExpect(status().isMethodNotAllowed())
+                .andExpect(jsonPath("$.status").value(405))
+                .andExpect(jsonPath("$.code").value("METHOD_NOT_ALLOWED"));
+
+        mockMvc.perform(post("/api/v1/urls/analyze")
+                        .contentType(MediaType.TEXT_PLAIN)
+                        .content("https://example.com"))
+                .andExpect(status().isUnsupportedMediaType())
+                .andExpect(jsonPath("$.status").value(415))
+                .andExpect(jsonPath("$.code").value("UNSUPPORTED_MEDIA_TYPE"));
+
+        mockMvc.perform(get("/api/v1/urls/does-not-exist"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.status").value(404))
+                .andExpect(jsonPath("$.code").value("ENDPOINT_NOT_FOUND"));
     }
 }

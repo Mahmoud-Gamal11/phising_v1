@@ -16,28 +16,22 @@ import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 /**
  * Coordinates the asynchronous threat intelligence lifecycle for {@link UrlAnalysisRecord}
  * entities using the provider-agnostic {@link ThreatIntelligenceProvider} port.
  *
- * <p>Hardening guarantees:
+ * <p>Concurrency and transaction guarantees:
  * <ul>
- *   <li>Database connections are NOT held open across external HTTP calls (no outer
- *       {@code @Transactional} wrapping network I/O).</li>
- *   <li>Uses a fixed-size striped in-process {@link ReentrantLock} keyed by {@code urlHash} to
- *       prevent concurrent duplicate submissions for the same URL within a single JVM instance.
- *       (Multi-instance deployments would require a database unique partial index or distributed
- *       lock in a future phase.)</li>
- *   <li>Reuses an existing non-stale in-progress ({@code PENDING} / {@code ANALYZING}) record for
- *       the same URL hash instead of submitting duplicate provider scans. Stale pending records
- *       older than {@code pendingTimeout} are not reused indefinitely.</li>
- *   <li>Explicitly separates {@link AnalysisStatus#COMPLETED} cache lookups from
- *       {@link AnalysisStatus#FAILED} cooldown lookups; failed records are never treated as
- *       completed or {@link DecisionStatus#SAFE}.</li>
- *   <li>Does not apply arbitrary detection thresholds on completion; {@code decisionStatus} and
- *       {@code riskLevel} remain unset until a confirmed verdict policy is implemented.</li>
+ *   <li>Database connections are NOT held open across external HTTP calls.</li>
+ *   <li>Uses a 64-stripe in-process {@link ReentrantLock} keyed by {@code urlHash} to guarantee
+ *       at most one active {@code PENDING}/{@code ANALYZING} record and one background dispatch
+ *       per URL hash within a single JVM instance.</li>
+ *   <li>Validates all status transitions through {@link AnalysisStateMachine}.</li>
+ *   <li>Optimistic locking ({@code @Version} on {@link UrlAnalysisRecord}) prevents lost updates
+ *       between concurrent background workers and status polling requests.</li>
  * </ul>
  */
 @Service
@@ -48,19 +42,110 @@ public class UrlThreatIntelligenceOrchestrator {
     private final ThreatIntelligenceProvider threatIntelligenceProvider;
     private final UrlAnalysisRecordRepository repository;
     private final UrlAnalysisProperties urlAnalysisProperties;
+    private final AnalysisStateMachine stateMachine;
     private final ReentrantLock[] submissionLocks;
+
+    @Autowired
+    public UrlThreatIntelligenceOrchestrator(
+            ThreatIntelligenceProvider threatIntelligenceProvider,
+            UrlAnalysisRecordRepository repository,
+            UrlAnalysisProperties urlAnalysisProperties,
+            AnalysisStateMachine stateMachine
+    ) {
+        this.threatIntelligenceProvider = threatIntelligenceProvider;
+        this.repository = repository;
+        this.urlAnalysisProperties = urlAnalysisProperties;
+        this.stateMachine = stateMachine;
+        this.submissionLocks = new ReentrantLock[LOCK_STRIPES];
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            this.submissionLocks[i] = new ReentrantLock();
+        }
+    }
 
     public UrlThreatIntelligenceOrchestrator(
             ThreatIntelligenceProvider threatIntelligenceProvider,
             UrlAnalysisRecordRepository repository,
             UrlAnalysisProperties urlAnalysisProperties
     ) {
-        this.threatIntelligenceProvider = threatIntelligenceProvider;
-        this.repository = repository;
-        this.urlAnalysisProperties = urlAnalysisProperties;
-        this.submissionLocks = new ReentrantLock[LOCK_STRIPES];
-        for (int i = 0; i < LOCK_STRIPES; i++) {
-            this.submissionLocks[i] = new ReentrantLock();
+        this(threatIntelligenceProvider, repository, urlAnalysisProperties, new AnalysisStateMachine());
+    }
+
+    /**
+     * Outcome of registering a new pending analysis record or reusing an active one.
+     */
+    public record PendingRegistration(UrlAnalysisRecord record, boolean reused) {
+    }
+
+    /**
+     * Atomically (within one JVM) reuses an existing non-stale {@code PENDING}/{@code ANALYZING}
+     * record for the same {@code urlHash} or persists a new {@code PENDING} record ready for
+     * background execution. Performs zero external HTTP calls.
+     */
+    public PendingRegistration registerOrReusePending(UrlAnalysisRecord candidate) {
+        ReentrantLock lock = lockFor(candidate.getUrlHash());
+        lock.lock();
+        try {
+            Instant now = Instant.now();
+            Optional<UrlAnalysisRecord> existingActive = repository
+                    .findFirstByUrlHashOrderByCreatedAtDesc(candidate.getUrlHash())
+                    .filter(existing -> isReusableActive(existing, now));
+
+            if (existingActive.isPresent()) {
+                return new PendingRegistration(existingActive.get(), true);
+            }
+
+            candidate.setAnalysisStatus(AnalysisStatus.PENDING);
+            UrlAnalysisRecord saved = repository.save(candidate);
+            return new PendingRegistration(saved, false);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Executes external threat intelligence submission on a background worker thread for a
+     * previously persisted {@code PENDING} record. Reloads the entity by ID so no managed JPA
+     * entity is ever passed across thread boundaries.
+     */
+    public UrlAnalysisRecord submitPersistedRecord(UUID recordId) {
+        UrlAnalysisRecord record = repository.findById(recordId)
+                .orElseThrow(() -> new ResourceNotFoundException("URL analysis record not found."));
+
+        if (record.getAnalysisStatus() == AnalysisStatus.COMPLETED
+                || record.getAnalysisStatus() == AnalysisStatus.FAILED) {
+            return record;
+        }
+        if (record.getVirusTotalAnalysisId() != null && !record.getVirusTotalAnalysisId().isBlank()) {
+            return record;
+        }
+
+        // Transition PENDING -> ANALYZING before external I/O (short repo call, no open tx during HTTP)
+        stateMachine.validateTransition(record.getAnalysisStatus(), AnalysisStatus.ANALYZING);
+        record.setAnalysisStatus(AnalysisStatus.ANALYZING);
+        record = repository.save(record);
+
+        try {
+            ThreatIntelligenceSubmission submission =
+                    threatIntelligenceProvider.submitUrl(record.getNormalizedUrl());
+
+            // Reload fresh version after external HTTP call
+            UrlAnalysisRecord fresh = repository.findById(recordId).orElse(record);
+            if (fresh.getAnalysisStatus() == AnalysisStatus.COMPLETED
+                    || fresh.getAnalysisStatus() == AnalysisStatus.FAILED) {
+                return fresh;
+            }
+            fresh.setVirusTotalAnalysisId(submission.providerAnalysisId());
+            fresh.setAnalysisSource(submission.source());
+            stateMachine.validateTransition(fresh.getAnalysisStatus(), AnalysisStatus.ANALYZING);
+            fresh.setAnalysisStatus(AnalysisStatus.ANALYZING);
+            return repository.save(fresh);
+        } catch (ThreatIntelligenceException ex) {
+            UrlAnalysisRecord fresh = repository.findById(recordId).orElse(record);
+            if (fresh.getAnalysisStatus() != AnalysisStatus.COMPLETED) {
+                markFailed(fresh);
+                repository.save(fresh);
+            }
+            throw ex;
         }
     }
 
@@ -78,8 +163,7 @@ public class UrlThreatIntelligenceOrchestrator {
 
     /**
      * Returns an active (within {@code failedCacheTtl}) {@link AnalysisStatus#FAILED} record for
-     * the given URL hash, allowing callers to inspect recent provider failures without confusing
-     * them with completed or safe analyses.
+     * the given URL hash.
      */
     public Optional<UrlAnalysisRecord> findActiveFailedRecord(String urlHash) {
         return repository.findFirstByUrlHashAndAnalysisStatusAndCacheExpiresAtAfterOrderByUpdatedAtDesc(
@@ -90,11 +174,8 @@ public class UrlThreatIntelligenceOrchestrator {
     }
 
     /**
-     * Reuses an existing non-stale active analysis for the same URL hash if present, or submits
-     * the URL to the configured threat intelligence provider and persists the returned analysis ID.
-     *
-     * @param newRecord a new (unsaved) or pending analysis record
-     * @return the reused active record or the newly persisted submitted record
+     * Synchronous reuse-or-submit helper retained for direct orchestrator callers and backward
+     * compatibility with Phase 2/2.1 tests.
      */
     public UrlAnalysisRecord submitOrReuseAnalysis(UrlAnalysisRecord newRecord) {
         ReentrantLock lock = lockFor(newRecord.getUrlHash());
@@ -130,11 +211,9 @@ public class UrlThreatIntelligenceOrchestrator {
      * Retrieves the latest analysis state from the threat intelligence provider for the given
      * persisted record ID and updates the database record accordingly.
      *
-     * <p>Records already in terminal states ({@link AnalysisStatus#COMPLETED} or
-     * {@link AnalysisStatus#FAILED}) are returned immediately without calling the provider.
-     *
-     * @param recordId identifier of the persisted {@link UrlAnalysisRecord}
-     * @return the updated analysis record
+     * <p>Records in terminal states ({@code COMPLETED} / {@code FAILED}) or still queued as
+     * {@code PENDING} without a provider analysis ID yet are returned immediately without calling
+     * the external provider.
      */
     public UrlAnalysisRecord refreshAnalysisStatus(UUID recordId) {
         UrlAnalysisRecord record = repository.findById(recordId)
@@ -147,26 +226,44 @@ public class UrlThreatIntelligenceOrchestrator {
 
         String providerAnalysisId = record.getVirusTotalAnalysisId();
         if (providerAnalysisId == null || providerAnalysisId.isBlank()) {
+            if (record.getAnalysisStatus() == AnalysisStatus.PENDING
+                    || record.getAnalysisStatus() == AnalysisStatus.ANALYZING) {
+                // Background worker has not yet persisted the external analysis ID; remain in progress
+                return record;
+            }
             throw new InvalidRequestException("Analysis record does not have a provider analysis identifier.");
         }
 
         try {
             ThreatIntelligenceResult result = threatIntelligenceProvider.getAnalysis(providerAnalysisId);
-            record.setAnalysisStatus(result.status());
+
+            // Reload fresh version after external HTTP call
+            UrlAnalysisRecord fresh = repository.findById(recordId).orElse(record);
+            if (fresh.getAnalysisStatus() == AnalysisStatus.COMPLETED
+                    || fresh.getAnalysisStatus() == AnalysisStatus.FAILED) {
+                return fresh;
+            }
+
+            AnalysisStatus targetStatus = result.status() == AnalysisStatus.PENDING
+                    ? AnalysisStatus.ANALYZING
+                    : result.status();
+            stateMachine.validateTransition(fresh.getAnalysisStatus(), targetStatus);
+            fresh.setAnalysisStatus(targetStatus);
 
             if (result.isCompleted()) {
                 Instant analyzedAt = result.analyzedAt() != null ? result.analyzedAt() : Instant.now();
-                record.applyDetectionStats(result.detectionStats());
-                record.setAnalyzedAt(analyzedAt);
-                record.setCacheExpiresAt(analyzedAt.plus(urlAnalysisProperties.cacheTtl()));
-                // Intentionally leave decisionStatus and riskLevel unset until a confirmed
-                // VerdictPolicy is introduced (do not assume malicious == 0 implies SAFE).
+                fresh.applyDetectionStats(result.detectionStats());
+                fresh.setAnalyzedAt(analyzedAt);
+                fresh.setCacheExpiresAt(analyzedAt.plus(urlAnalysisProperties.cacheTtl()));
             }
 
-            return repository.save(record);
+            return repository.save(fresh);
         } catch (ThreatIntelligenceException ex) {
-            markFailed(record);
-            repository.save(record);
+            UrlAnalysisRecord fresh = repository.findById(recordId).orElse(record);
+            if (fresh.getAnalysisStatus() != AnalysisStatus.COMPLETED) {
+                markFailed(fresh);
+                repository.save(fresh);
+            }
             throw ex;
         }
     }
@@ -183,12 +280,10 @@ public class UrlThreatIntelligenceOrchestrator {
         return submissionLocks[index];
     }
 
-    private boolean isReusableInProgress(UrlAnalysisRecord record, Instant now) {
+    private boolean isReusableActive(UrlAnalysisRecord record, Instant now) {
         AnalysisStatus status = record.getAnalysisStatus();
         boolean inProgress = status == AnalysisStatus.PENDING || status == AnalysisStatus.ANALYZING;
-        boolean hasProviderId = record.getVirusTotalAnalysisId() != null
-                && !record.getVirusTotalAnalysisId().isBlank();
-        if (!inProgress || !hasProviderId) {
+        if (!inProgress) {
             return false;
         }
         Instant createdAt = record.getCreatedAt();
@@ -198,8 +293,16 @@ public class UrlThreatIntelligenceOrchestrator {
         return createdAt.plus(urlAnalysisProperties.pendingTimeout()).isAfter(now);
     }
 
+    private boolean isReusableInProgress(UrlAnalysisRecord record, Instant now) {
+        boolean hasProviderId = record.getVirusTotalAnalysisId() != null
+                && !record.getVirusTotalAnalysisId().isBlank();
+        return hasProviderId && isReusableActive(record, now);
+    }
+
     private void markFailed(UrlAnalysisRecord record) {
-        record.setAnalysisStatus(AnalysisStatus.FAILED);
+        if (stateMachine.isValidTransition(record.getAnalysisStatus(), AnalysisStatus.FAILED)) {
+            record.setAnalysisStatus(AnalysisStatus.FAILED);
+        }
         record.setDecisionStatus(DecisionStatus.COULD_NOT_VERIFY);
         record.setRiskLevel(RiskLevel.UNKNOWN);
         record.setCacheExpiresAt(Instant.now().plus(urlAnalysisProperties.failedCacheTtl()));

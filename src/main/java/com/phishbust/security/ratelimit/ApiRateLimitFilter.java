@@ -18,10 +18,16 @@ import org.springframework.web.filter.OncePerRequestFilter;
 /**
  * Servlet filter enforcing API rate limiting on {@code /api/**} endpoints while excluding
  * Actuator health/info endpoints, Swagger UI docs, and CORS preflight {@code OPTIONS} requests.
+ *
+ * <p>Read/polling requests ({@code GET}/{@code HEAD}) use a separate per-IP bucket namespace
+ * ({@code READ:<ip>}) from write/submission requests ({@code WRITE:<ip>}) so hitting a URL
+ * submission burst limit does not block legitimate polling of already-accepted analyses while
+ * still protecting polling endpoints from abuse.
  */
 @Component
 public class ApiRateLimitFilter extends OncePerRequestFilter {
 
+    private static final String RATE_LIMIT_LIMIT_HEADER = "X-RateLimit-Limit";
     private static final String RATE_LIMIT_REMAINING_HEADER = "X-RateLimit-Remaining";
 
     private final RateLimitProperties properties;
@@ -60,7 +66,10 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
             FilterChain filterChain
     ) throws ServletException, IOException {
         String clientIp = clientIpResolver.resolveClientIp(request);
-        RateLimitDecision decision = rateLimiter.tryConsume(clientIp);
+        String bucketKey = resolveBucketNamespace(request.getMethod()) + ":" + clientIp;
+        RateLimitDecision decision = rateLimiter.tryConsume(bucketKey);
+
+        response.setHeader(RATE_LIMIT_LIMIT_HEADER, String.valueOf(properties.requestsPerMinute()));
 
         if (decision.allowed()) {
             response.setHeader(RATE_LIMIT_REMAINING_HEADER, String.valueOf(decision.remainingTokens()));
@@ -80,5 +89,12 @@ public class ApiRateLimitFilter extends OncePerRequestFilter {
                 request.getRequestURI()
         );
         objectMapper.writeValue(response.getOutputStream(), error);
+    }
+
+    private String resolveBucketNamespace(String method) {
+        if (HttpMethod.GET.matches(method) || HttpMethod.HEAD.matches(method)) {
+            return "READ";
+        }
+        return "WRITE";
     }
 }

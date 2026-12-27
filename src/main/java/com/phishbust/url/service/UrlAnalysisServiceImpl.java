@@ -5,7 +5,9 @@ import com.phishbust.common.enums.AnalysisStatus;
 import com.phishbust.common.enums.DecisionStatus;
 import com.phishbust.common.enums.RiskLevel;
 import com.phishbust.common.exception.ResourceNotFoundException;
+import com.phishbust.config.LexicalAnalysisProperties;
 import com.phishbust.config.VirusTotalProperties;
+import com.phishbust.integration.ai.AiAnalysisService;
 import com.phishbust.integration.threatintel.ThreatIntelligenceException;
 import com.phishbust.url.domain.entity.UrlAnalysisRecord;
 import com.phishbust.url.domain.enums.AnalysisResolution;
@@ -15,6 +17,9 @@ import com.phishbust.url.domain.model.VerdictEvaluation;
 import com.phishbust.url.lexical.LexicalAnalysisEngine;
 import com.phishbust.url.mapper.UrlAnalysisMapper;
 import com.phishbust.url.repository.UrlAnalysisRecordRepository;
+import com.phishbust.url.service.UrlThreatIntelligenceOrchestrator.PendingRegistration;
+import com.phishbust.url.verdict.EvidenceItem;
+import com.phishbust.url.verdict.VerdictEvidenceContext;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -26,10 +31,13 @@ import org.springframework.stereotype.Service;
 
 /**
  * Core URL analysis workflow service connecting validation, normalization, SHA-256 hashing,
- * completed cache lookup, failed cooldown enforcement, pending analysis reuse, asynchronous
- * threat intelligence orchestration, and verdict policy evaluation.
+ * completed cache lookup, failed cooldown enforcement, non-blocking asynchronous background
+ * submission, pending analysis reuse, lexical signal extraction, AI evidence foundation, and
+ * versioned multi-signal verdict evaluation.
  *
- * <p>Never logs raw URLs, query parameters, or provider credentials.
+ * <p>Request-thread non-blocking guarantee: {@link #analyzeUrl(String)} performs zero external
+ * HTTP calls; new analyses persist {@code PENDING} and dispatch work to
+ * {@link UrlAnalysisBackgroundWorker} before returning {@code 202 Accepted}.
  */
 @Service
 public class UrlAnalysisServiceImpl implements UrlAnalysisService {
@@ -40,32 +48,41 @@ public class UrlAnalysisServiceImpl implements UrlAnalysisService {
     private final UrlNormalizer urlNormalizer;
     private final UrlHasher urlHasher;
     private final UrlThreatIntelligenceOrchestrator orchestrator;
+    private final UrlAnalysisBackgroundWorker backgroundWorker;
     private final UrlAnalysisRecordRepository repository;
     private final UrlAnalysisMapper mapper;
     private final VerdictPolicy verdictPolicy;
     private final VirusTotalProperties virusTotalProperties;
     private final LexicalAnalysisEngine lexicalAnalysisEngine;
+    private final LexicalAnalysisProperties lexicalAnalysisProperties;
+    private final AiAnalysisService aiAnalysisService;
 
     public UrlAnalysisServiceImpl(
             UrlValidator urlValidator,
             UrlNormalizer urlNormalizer,
             UrlHasher urlHasher,
             UrlThreatIntelligenceOrchestrator orchestrator,
+            UrlAnalysisBackgroundWorker backgroundWorker,
             UrlAnalysisRecordRepository repository,
             UrlAnalysisMapper mapper,
             VerdictPolicy verdictPolicy,
             VirusTotalProperties virusTotalProperties,
-            LexicalAnalysisEngine lexicalAnalysisEngine
+            LexicalAnalysisEngine lexicalAnalysisEngine,
+            LexicalAnalysisProperties lexicalAnalysisProperties,
+            AiAnalysisService aiAnalysisService
     ) {
         this.urlValidator = urlValidator;
         this.urlNormalizer = urlNormalizer;
         this.urlHasher = urlHasher;
         this.orchestrator = orchestrator;
+        this.backgroundWorker = backgroundWorker;
         this.repository = repository;
         this.mapper = mapper;
         this.verdictPolicy = verdictPolicy;
         this.virusTotalProperties = virusTotalProperties;
         this.lexicalAnalysisEngine = lexicalAnalysisEngine;
+        this.lexicalAnalysisProperties = lexicalAnalysisProperties;
+        this.aiAnalysisService = aiAnalysisService;
     }
 
     @Override
@@ -75,22 +92,22 @@ public class UrlAnalysisServiceImpl implements UrlAnalysisService {
         String urlHash = urlHasher.sha256Hex(normalizedUrl);
         List<SecuritySignal> lexicalSignals = lexicalAnalysisEngine.analyze(normalizedUrl);
 
-        // 1. Check active COMPLETED cache (explicitly excludes FAILED records)
+        // 1. Check active COMPLETED cache (explicitly excludes FAILED records; never repeats AI/VT)
         Optional<UrlAnalysisRecord> completedCache = orchestrator.findActiveCompletedCache(urlHash);
         if (completedCache.isPresent()) {
-            UrlAnalysisRecord cached = ensureVerdictEvaluated(completedCache.get(), lexicalSignals);
-            return mapper.toDomain(cached, lexicalSignals, AnalysisResolution.CACHE_HIT, null);
+            EvaluatedRecord evaluated = evaluateAndPersistIfVersionChanged(completedCache.get(), lexicalSignals, List.of());
+            return mapper.toDomain(evaluated.record(), lexicalSignals, AnalysisResolution.CACHE_HIT, null, evaluated.evaluation());
         }
 
         // 2. Check active FAILED cooldown (avoid immediately resubmitting during cooldown)
         Optional<UrlAnalysisRecord> failedCooldown = orchestrator.findActiveFailedRecord(urlHash);
         if (failedCooldown.isPresent()) {
-            UrlAnalysisRecord failed = failedCooldown.get();
-            Long retryAfter = computeRemainingSeconds(failed.getCacheExpiresAt());
-            return mapper.toDomain(failed, lexicalSignals, AnalysisResolution.FAILED_COOLDOWN, retryAfter);
+            EvaluatedRecord evaluated = evaluateAndPersistIfVersionChanged(failedCooldown.get(), lexicalSignals, List.of());
+            Long retryAfter = computeRemainingSeconds(evaluated.record().getCacheExpiresAt());
+            return mapper.toDomain(evaluated.record(), lexicalSignals, AnalysisResolution.FAILED_COOLDOWN, retryAfter, evaluated.evaluation());
         }
 
-        // 3. Reuse active PENDING/ANALYZING analysis or initiate new asynchronous submission
+        // 3. Reuse active PENDING/ANALYZING record OR persist PENDING and dispatch background worker
         UrlAnalysisRecord candidate = new UrlAnalysisRecord(
                 validatedUrl,
                 normalizedUrl,
@@ -99,21 +116,39 @@ public class UrlAnalysisServiceImpl implements UrlAnalysisService {
                 AnalysisSource.VIRUSTOTAL
         );
 
-        try {
-            UrlAnalysisRecord persisted = orchestrator.submitOrReuseAnalysis(candidate);
-            boolean reused = persisted != candidate;
-            AnalysisResolution resolution = reused
-                    ? AnalysisResolution.PENDING_REUSE
-                    : AnalysisResolution.NEW_ANALYSIS;
+        PendingRegistration registration = orchestrator.registerOrReusePending(candidate);
+        UrlAnalysisRecord persisted = registration.record();
+
+        if (registration.reused()) {
+            VerdictEvaluation evaluation = evaluateCurrentEvidence(persisted, lexicalSignals, List.of());
+            persisted.setDecisionStatus(evaluation.decisionStatus());
+            persisted.setRiskLevel(evaluation.riskLevel());
             Long retryAfter = computeRetryAfterForStatus(persisted);
-            return mapper.toDomain(persisted, lexicalSignals, resolution, retryAfter);
-        } catch (ThreatIntelligenceException ex) {
-            log.warn("Threat intelligence submission failed with code {} for urlHash {}", ex.getErrorCode(), urlHash);
-            // Orchestrator has already persisted candidate as FAILED + COULD_NOT_VERIFY + UNKNOWN
-            UrlAnalysisRecord failedRecord = ensureFailedState(candidate);
-            Long retryAfter = computeRemainingSeconds(failedRecord.getCacheExpiresAt());
-            return mapper.toDomain(failedRecord, lexicalSignals, AnalysisResolution.NEW_ANALYSIS, retryAfter);
+            return mapper.toDomain(persisted, lexicalSignals, AnalysisResolution.PENDING_REUSE, retryAfter, evaluation);
         }
+
+        // Dispatch immutable task (only IDs/Strings, never JPA entity) to bounded background executor
+        UrlAnalysisBackgroundTask task = new UrlAnalysisBackgroundTask(
+                persisted.getId(),
+                persisted.getNormalizedUrl(),
+                persisted.getUrlHash()
+        );
+        boolean dispatched = backgroundWorker.dispatch(task);
+
+        if (!dispatched) {
+            // Queue saturated: backgroundWorker persisted FAILED + COULD_NOT_VERIFY cleanly
+            UrlAnalysisRecord rejected = repository.findById(persisted.getId()).orElse(persisted);
+            rejected = ensureFailedStatus(rejected);
+            VerdictEvaluation evaluation = evaluateCurrentEvidence(rejected, lexicalSignals, List.of());
+            Long retryAfter = computeRemainingSeconds(rejected.getCacheExpiresAt());
+            return mapper.toDomain(rejected, lexicalSignals, AnalysisResolution.NEW_ANALYSIS, retryAfter, evaluation);
+        }
+
+        VerdictEvaluation evaluation = evaluateCurrentEvidence(persisted, lexicalSignals, List.of());
+        persisted.setDecisionStatus(evaluation.decisionStatus());
+        persisted.setRiskLevel(evaluation.riskLevel());
+        Long retryAfter = computeRetryAfterForStatus(persisted);
+        return mapper.toDomain(persisted, lexicalSignals, AnalysisResolution.NEW_ANALYSIS, retryAfter, evaluation);
     }
 
     @Override
@@ -121,51 +156,107 @@ public class UrlAnalysisServiceImpl implements UrlAnalysisService {
         UrlAnalysisRecord record = repository.findById(analysisId)
                 .orElseThrow(() -> new ResourceNotFoundException("URL analysis record not found."));
 
+        boolean refreshedFromInProgress = false;
         if (record.getAnalysisStatus() == AnalysisStatus.PENDING
                 || record.getAnalysisStatus() == AnalysisStatus.ANALYZING) {
+            refreshedFromInProgress = true;
             try {
                 record = orchestrator.refreshAnalysisStatus(analysisId);
             } catch (ThreatIntelligenceException ex) {
                 log.warn("Threat intelligence status refresh failed with code {} for analysisId {}",
                         ex.getErrorCode(), analysisId);
                 record = repository.findById(analysisId).orElse(record);
-                record = ensureFailedState(record);
+                record = ensureFailedStatus(record);
             }
         }
 
         // Regenerate stateless lexical signals deterministically from stored normalizedUrl
         List<SecuritySignal> lexicalSignals = lexicalAnalysisEngine.analyze(record.getNormalizedUrl());
 
-        if (record.getAnalysisStatus() == AnalysisStatus.COMPLETED) {
-            record = ensureVerdictEvaluated(record, lexicalSignals);
+        // Invoke AI evidence only on fresh completion/refresh or first-time verdict evaluation;
+        // do not repeat external AI inference during policy-version reevaluation of an already-evaluated record.
+        boolean shouldInvokeAi = refreshedFromInProgress || record.getDecisionStatus() == null;
+        List<EvidenceItem> aiEvidence = shouldInvokeAi
+                ? collectAiEvidence(record.getNormalizedUrl(), record.getUrlHash(), lexicalSignals)
+                : List.of();
+
+        VerdictEvaluation evaluation;
+        if (record.getAnalysisStatus() == AnalysisStatus.COMPLETED
+                || record.getAnalysisStatus() == AnalysisStatus.FAILED) {
+            EvaluatedRecord evaluated = evaluateAndPersistIfVersionChanged(record, lexicalSignals, aiEvidence);
+            record = evaluated.record();
+            evaluation = evaluated.evaluation();
+        } else {
+            evaluation = evaluateCurrentEvidence(record, lexicalSignals, aiEvidence);
+            record.setDecisionStatus(evaluation.decisionStatus());
+            record.setRiskLevel(evaluation.riskLevel());
         }
 
         Long retryAfter = computeRetryAfterForStatus(record);
-        return mapper.toDomain(record, lexicalSignals, AnalysisResolution.RETRIEVED, retryAfter);
+        return mapper.toDomain(record, lexicalSignals, AnalysisResolution.RETRIEVED, retryAfter, evaluation);
     }
 
-    private UrlAnalysisRecord ensureVerdictEvaluated(UrlAnalysisRecord record, List<SecuritySignal> signals) {
-        if (record.getDecisionStatus() == null) {
-            VerdictEvaluation evaluation = verdictPolicy.evaluate(
-                    record.getAnalysisStatus(),
-                    record.getDetectionStats(),
-                    signals
-            );
+    private List<EvidenceItem> collectAiEvidence(
+            String normalizedUrl,
+            String urlHash,
+            List<SecuritySignal> lexicalSignals
+    ) {
+        return aiAnalysisService.evaluateUrl(normalizedUrl, urlHash, lexicalSignals)
+                .map(List::of)
+                .orElse(List.of());
+    }
+
+    /**
+     * Evaluates the verdict against the active policy version and persists ONLY when the stored
+     * record lacks a verdict or was evaluated under a different policy version.
+     * Never modifies {@code analyzedAt}, {@code cacheExpiresAt}, or VirusTotal detection stats.
+     */
+    private EvaluatedRecord evaluateAndPersistIfVersionChanged(
+            UrlAnalysisRecord record,
+            List<SecuritySignal> signals,
+            List<EvidenceItem> additionalEvidence
+    ) {
+        VerdictEvaluation evaluation = evaluateCurrentEvidence(record, signals, additionalEvidence);
+        String activeVersion = verdictPolicy.policyVersion();
+        boolean needsPersistence = record.getDecisionStatus() == null
+                || !activeVersion.equals(record.getVerdictPolicyVersion());
+
+        if (needsPersistence) {
             record.setDecisionStatus(evaluation.decisionStatus());
             record.setRiskLevel(evaluation.riskLevel());
-            return repository.save(record);
+            record.setVerdictPolicyVersion(evaluation.policyVersion());
+            record.setVerdictEvaluatedAt(evaluation.evaluatedAt());
+            record.setVerdictSummary(truncateSummary(evaluation.summary()));
+            UrlAnalysisRecord saved = repository.save(record);
+            return new EvaluatedRecord(saved, evaluation);
         }
-        return record;
+
+        return new EvaluatedRecord(record, evaluation);
     }
 
-    private UrlAnalysisRecord ensureFailedState(UrlAnalysisRecord record) {
+    private VerdictEvaluation evaluateCurrentEvidence(
+            UrlAnalysisRecord record,
+            List<SecuritySignal> signals,
+            List<EvidenceItem> additionalEvidence
+    ) {
+        VerdictEvidenceContext context = new VerdictEvidenceContext(
+                record.getAnalysisStatus(),
+                record.getDetectionStats(),
+                record.getAnalyzedAt(),
+                signals,
+                lexicalAnalysisProperties.enabled(),
+                additionalEvidence,
+                Instant.now()
+        );
+        return verdictPolicy.evaluate(context);
+    }
+
+    private UrlAnalysisRecord ensureFailedStatus(UrlAnalysisRecord record) {
         if (record.getAnalysisStatus() != AnalysisStatus.FAILED) {
             record.setAnalysisStatus(AnalysisStatus.FAILED);
         }
-        if (record.getDecisionStatus() == null || record.getDecisionStatus() == DecisionStatus.SAFE) {
+        if (record.getDecisionStatus() == DecisionStatus.SAFE) {
             record.setDecisionStatus(DecisionStatus.COULD_NOT_VERIFY);
-        }
-        if (record.getRiskLevel() == null) {
             record.setRiskLevel(RiskLevel.UNKNOWN);
         }
         return record;
@@ -188,5 +279,15 @@ public class UrlAnalysisServiceImpl implements UrlAnalysisService {
         }
         long seconds = Duration.between(Instant.now(), expiresAt).toSeconds();
         return Math.max(1L, seconds);
+    }
+
+    private String truncateSummary(String summary) {
+        if (summary == null || summary.length() <= 512) {
+            return summary;
+        }
+        return summary.substring(0, 512);
+    }
+
+    private record EvaluatedRecord(UrlAnalysisRecord record, VerdictEvaluation evaluation) {
     }
 }

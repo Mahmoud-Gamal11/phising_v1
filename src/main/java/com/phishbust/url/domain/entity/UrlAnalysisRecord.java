@@ -16,6 +16,7 @@ import jakarta.persistence.Index;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.PreUpdate;
 import jakarta.persistence.Table;
+import jakarta.persistence.Version;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
@@ -102,6 +103,19 @@ public class UrlAnalysisRecord {
 
     @Column(name = "cache_expires_at")
     private Instant cacheExpiresAt;
+
+    @Column(name = "verdict_policy_version", length = 64)
+    private String verdictPolicyVersion;
+
+    @Column(name = "verdict_evaluated_at")
+    private Instant verdictEvaluatedAt;
+
+    @Column(name = "verdict_summary", length = 512)
+    private String verdictSummary;
+
+    @Version
+    @Column(name = "version", nullable = false)
+    private int version;
 
     protected UrlAnalysisRecord() {
         // Required by JPA
@@ -258,5 +272,33 @@ public class UrlAnalysisRecord {
 
     public void setCacheExpiresAt(Instant cacheExpiresAt) {
         this.cacheExpiresAt = cacheExpiresAt;
+    }
+
+    public String getVerdictPolicyVersion() {
+        return verdictPolicyVersion;
+    }
+
+    public void setVerdictPolicyVersion(String verdictPolicyVersion) {
+        this.verdictPolicyVersion = verdictPolicyVersion;
+    }
+
+    public Instant getVerdictEvaluatedAt() {
+        return verdictEvaluatedAt;
+    }
+
+    public void setVerdictEvaluatedAt(Instant verdictEvaluatedAt) {
+        this.verdictEvaluatedAt = verdictEvaluatedAt;
+    }
+
+    public String getVerdictSummary() {
+        return verdictSummary;
+    }
+
+    public void setVerdictSummary(String verdictSummary) {
+        this.verdictSummary = verdictSummary;
+    }
+
+    public int getVersion() {
+        return version;
     }
 }

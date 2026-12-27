@@ -125,6 +125,14 @@ class OracleIntegrationTest {
             assertThat(String.valueOf(row.get("version"))).isEqualTo("1");
             assertThat(((Number) row.get("success")).intValue()).isEqualTo(1);
         });
+        assertThat(history).anySatisfy(row -> {
+            assertThat(String.valueOf(row.get("version"))).isEqualTo("2");
+            assertThat(((Number) row.get("success")).intValue()).isEqualTo(1);
+        });
+        assertThat(history).anySatisfy(row -> {
+            assertThat(String.valueOf(row.get("version"))).isEqualTo("3");
+            assertThat(((Number) row.get("success")).intValue()).isEqualTo(1);
+        });
 
         List<String> indexes = jdbcTemplate.queryForList(
                 "SELECT index_name FROM user_indexes WHERE table_name = 'URL_ANALYSIS_RECORDS' ORDER BY index_name",
@@ -154,6 +162,18 @@ class OracleIntegrationTest {
         assertThat(columns).anySatisfy(c -> {
             assertThat(c.get("COLUMN_NAME")).isEqualTo("CREATED_AT");
             assertThat(String.valueOf(c.get("DATA_TYPE"))).isEqualTo("TIMESTAMP(6) WITH TIME ZONE");
+        });
+        assertThat(columns).anySatisfy(c -> {
+            assertThat(c.get("COLUMN_NAME")).isEqualTo("VERDICT_POLICY_VERSION");
+            assertThat(c.get("DATA_TYPE")).isEqualTo("VARCHAR2");
+        });
+        assertThat(columns).anySatisfy(c -> {
+            assertThat(c.get("COLUMN_NAME")).isEqualTo("VERDICT_EVALUATED_AT");
+            assertThat(String.valueOf(c.get("DATA_TYPE"))).isEqualTo("TIMESTAMP(6) WITH TIME ZONE");
+        });
+        assertThat(columns).anySatisfy(c -> {
+            assertThat(c.get("COLUMN_NAME")).isEqualTo("VERSION");
+            assertThat(c.get("DATA_TYPE")).isEqualTo("NUMBER");
         });
 
         List<String> constraints = jdbcTemplate.queryForList(
@@ -333,7 +353,7 @@ class OracleIntegrationTest {
     }
 
     @Test
-    void urlAnalysisServicePersistsRefreshesAndServesCompletedCacheOnRealOracle() {
+    void urlAnalysisServicePersistsRefreshesAndServesCompletedCacheOnRealOracle() throws Exception {
             String host = "phase3-" + UUID.randomUUID() + ".oracle-it.test";
             String uniqueUrl = "https://" + host + "/login?ref=1";
             String sameNormalizedDifferentCaseUrl = "HTTPS://" + host.toUpperCase() + ":443/login?ref=1";
@@ -360,14 +380,42 @@ class OracleIntegrationTest {
                 assertThat(submitted.analysisStatus()).isEqualTo(AnalysisStatus.PENDING);
                 assertThat(submitted.resolution()).isEqualTo(AnalysisResolution.NEW_ANALYSIS);
 
-                UrlAnalysisResult retrieved = urlAnalysisService.getAnalysisById(createdId);
+                // Await background worker submission + GET refresh to COMPLETED on real Oracle
+                UrlAnalysisResult retrieved = null;
+                long deadline = System.currentTimeMillis() + 5_000L;
+                while (System.currentTimeMillis() < deadline) {
+                    UrlAnalysisResult candidateResult = urlAnalysisService.getAnalysisById(createdId);
+                    if (candidateResult.analysisStatus() == AnalysisStatus.COMPLETED) {
+                        retrieved = candidateResult;
+                        break;
+                    }
+                    Thread.sleep(50);
+                }
+                assertThat(retrieved).isNotNull();
                 assertThat(retrieved.analysisStatus()).isEqualTo(AnalysisStatus.COMPLETED);
                 assertThat(retrieved.decisionStatus()).isEqualTo(DecisionStatus.DANGEROUS);
+                assertThat(retrieved.riskLevel()).isEqualTo(RiskLevel.HIGH);
+                assertThat(retrieved.verdictPolicyVersion()).isEqualTo("v2-multi-signal");
+                assertThat(retrieved.verdictEvaluatedAt()).isNotNull();
                 assertThat(retrieved.detectionStats().maliciousCount()).isEqualTo(2);
 
                 UrlAnalysisResult cached = urlAnalysisService.analyzeUrl(sameNormalizedDifferentCaseUrl);
                 assertThat(cached.id()).isEqualTo(createdId);
                 assertThat(cached.resolution()).isEqualTo(AnalysisResolution.CACHE_HIT);
+                assertThat(cached.verdictPolicyVersion()).isEqualTo("v2-multi-signal");
+
+                // Simulate legacy policy version row and verify reevaluation updates version without changing analyzedAt
+                UrlAnalysisRecord persisted = repository.findById(createdId).orElseThrow();
+                Instant originalAnalyzedAt = persisted.getAnalyzedAt();
+                persisted.setVerdictPolicyVersion("v1-conservative");
+                repository.saveAndFlush(persisted);
+
+                UrlAnalysisResult reevaluated = urlAnalysisService.analyzeUrl(uniqueUrl);
+                assertThat(reevaluated.resolution()).isEqualTo(AnalysisResolution.CACHE_HIT);
+                assertThat(reevaluated.verdictPolicyVersion()).isEqualTo("v2-multi-signal");
+                UrlAnalysisRecord afterReeval = repository.findById(createdId).orElseThrow();
+                assertThat(afterReeval.getVerdictPolicyVersion()).isEqualTo("v2-multi-signal");
+                assertThat(afterReeval.getAnalyzedAt()).isCloseTo(originalAnalyzedAt, within(1, ChronoUnit.MILLIS));
             } finally {
                 if (createdId != null) {
                     repository.deleteById(createdId);
